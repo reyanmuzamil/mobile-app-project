@@ -38,6 +38,48 @@ class _MapLocation {
   });
 }
 
+class _ArchivalPlate {
+  final String id;
+  final String source;
+  final String title;
+  final String description;
+  final int? yearStart;
+  final String imageUrl;
+  final String thumbUrl;
+  final String badge;
+  final String attribution;
+
+  const _ArchivalPlate({
+    required this.id,
+    required this.source,
+    required this.title,
+    required this.description,
+    this.yearStart,
+    required this.imageUrl,
+    required this.thumbUrl,
+    required this.badge,
+    required this.attribution,
+  });
+
+  factory _ArchivalPlate.fromJson(Map<String, dynamic> json) {
+    final rawImg = (json['image_url'] ?? '').toString();
+    final rawThumb = (json['thumb_url'] ?? '').toString();
+    return _ArchivalPlate(
+      id: (json['id'] ?? '').toString(),
+      source: (json['source'] ?? 'archive').toString(),
+      title: (json['title'] ?? 'Archival Record').toString(),
+      description: (json['description'] ?? '').toString(),
+      yearStart: json['year_start'] is int
+          ? json['year_start'] as int
+          : int.tryParse('${json['year_start'] ?? ''}'),
+      imageUrl: rawImg.isNotEmpty ? rawImg : rawThumb,
+      thumbUrl: rawThumb.isNotEmpty ? rawThumb : rawImg,
+      badge: (json['badge'] ?? 'Verified Archive').toString(),
+      attribution: (json['attribution'] ?? '').toString(),
+    );
+  }
+}
+
 class _TurnStep {
   final String instruction;
   final double distanceMeters;
@@ -115,7 +157,7 @@ class MapScreen extends StatefulWidget {
 }
 
 class _MapScreenState extends State<MapScreen> {
- // Dark Mode Palette
+  // Dark Mode Palette
   static const Color _bgDark = Color(0xFF161925);
   static const Color _surfaceNavy = Color(0xFF23395B);
   static const Color _accentCyan = Color(0xFF38BDF8);
@@ -147,6 +189,13 @@ class _MapScreenState extends State<MapScreen> {
 
   static const String _mapboxPublicToken =
       String.fromEnvironment('MAPBOX_PUBLIC_TOKEN');
+  static const String _backendBaseUrl = String.fromEnvironment(
+    'BACKEND_BASE_URL',
+    defaultValue: 'http://10.0.2.2:8000',
+  );
+
+  static const String _archivalOverlaySourceId = 'she_archival_overlay_source';
+  static const String _archivalOverlayLayerId = 'she_archival_overlay_layer';
 
   static const List<_MapLocation> _lahoreHeritageSites = [
     _MapLocation(
@@ -232,11 +281,11 @@ class _MapScreenState extends State<MapScreen> {
   ];
 
   void _dismissSearchDropdown() {
-  if (_searchResults.isNotEmpty || FocusScope.of(context).hasFocus) {
-    FocusScope.of(context).unfocus();
-    setState(() => _searchResults = []);
+    if (_searchResults.isNotEmpty || FocusScope.of(context).hasFocus) {
+      FocusScope.of(context).unfocus();
+      setState(() => _searchResults = []);
+    }
   }
-}
 
   static final CameraOptions _initialCamera = CameraOptions(
     center: Point(coordinates: Position(74.3132, 31.5880)),
@@ -279,18 +328,47 @@ class _MapScreenState extends State<MapScreen> {
   bool _ghostLayerEnabled = true;
   bool _isInspectionCardCollapsed = false;
 
+  // 3D Archival Image Overlay State
+  bool _archivalOverlayEnabled = true;
+  double _archivalOverlayOpacity = 0.75;
+  bool _isLoadingArchivalMedia = false;
+  List<_ArchivalPlate> _archivalPlates = [];
+  int _selectedPlateIndex = 0;
+
+  Offset? _archivalCardScreenOffset;
+
+  Future<void> _updateArchivalCardScreenPosition() async {
+    final map = _mapboxMap;
+    final loc = _inspectedLocation;
+    if (map == null ||
+        loc == null ||
+        !_archivalOverlayEnabled ||
+        _archivalPlates.isEmpty) {
+      if (_archivalCardScreenOffset != null && mounted) {
+        setState(() => _archivalCardScreenOffset = null);
+      }
+      return;
+    }
+
+    try {
+      final screenCoord = await map.pixelForCoordinate(
+        Point(coordinates: Position(loc.lng, loc.lat)),
+      );
+      if (!mounted) return;
+      setState(() {
+        _archivalCardScreenOffset = Offset(screenCoord.x, screenCoord.y);
+      });
+    } catch (_) {
+      // Ignore transient projection calls before style/camera settles
+    }
+  }
+
   String _routeProfile = 'driving';
   _RouteSummary? _activeRoute;
   StreamSubscription<geo.Position>? _navPositionSub;
   bool _isNavigating = false;
   int _currentStepIndex = 0;
   double _remainingDistanceMeters = 0;
-
-  List<_MapLocation> get _allLocations => [
-        ..._lahoreHeritageSites,
-        ..._customPins,
-        if (_temporarySearchPin != null) _temporarySearchPin!,
-      ];
 
   void _onMapCreated(MapboxMap mapboxMap) async {
     _mapboxMap = mapboxMap;
@@ -336,10 +414,165 @@ class _MapScreenState extends State<MapScreen> {
       );
       await _syncAllPinsOnMap();
       await _syncTemporal3DExtrusions();
+      await _syncArchivalImageOverlay();
       if (_activeRoute != null) {
         await _setGlowingRouteGeoJson(_activeRoute!.geometryCoordinates);
       }
     } catch (_) {}
+  }
+
+  String _proxiedImageUrl(String rawUrl) {
+    final base = _backendBaseUrl.endsWith('/')
+        ? _backendBaseUrl.substring(0, _backendBaseUrl.length - 1)
+        : _backendBaseUrl;
+    return '$base/image-proxy?url=${Uri.encodeQueryComponent(rawUrl)}';
+  }
+
+  List<List<double?>> _deriveOverlayQuad(_MapLocation loc) {
+    if (loc.footprintPolygon.length >= 4) {
+      final pts = loc.footprintPolygon;
+      double minLng = pts.first[0];
+      double maxLng = pts.first[0];
+      double minLat = pts.first[1];
+      double maxLat = pts.first[1];
+      for (final p in pts) {
+        if (p.length >= 2) {
+          minLng = math.min(minLng, p[0]);
+          maxLng = math.max(maxLng, p[0]);
+          minLat = math.min(minLat, p[1]);
+          maxLat = math.max(maxLat, p[1]);
+        }
+      }
+      // [topLeft, topRight, bottomRight, bottomLeft] as [lon, lat]
+      return [
+        [minLng, maxLat],
+        [maxLng, maxLat],
+        [maxLng, minLat],
+        [minLng, minLat],
+      ];
+    }
+
+    const double dLng = 0.00045;
+    const double dLat = 0.00038;
+    return [
+      [loc.lng - dLng, loc.lat + dLat],
+      [loc.lng + dLng, loc.lat + dLat],
+      [loc.lng + dLng, loc.lat - dLat],
+      [loc.lng - dLng, loc.lat - dLat],
+    ];
+  }
+
+  Future<void> _fetchArchivalMediaForLandmark(_MapLocation loc) async {
+    setState(() {
+      _isLoadingArchivalMedia = true;
+      _archivalPlates = [];
+      _selectedPlateIndex = 0;
+    });
+
+    try {
+      final base = _backendBaseUrl.endsWith('/')
+          ? _backendBaseUrl.substring(0, _backendBaseUrl.length - 1)
+          : _backendBaseUrl;
+
+      final cleanName = loc.name.split(',').first.trim();
+      final parts = loc.name.split(',').map((e) => e.trim()).toList();
+      final regionHint = parts.length > 1 ? parts[1] : null;
+
+      final response = await _dio.post(
+        '$base/explore',
+        data: {
+          'name': cleanName,
+          'raw_name': loc.name,
+          'lat': loc.lat,
+          'lon': loc.lng,
+          if (regionHint != null && regionHint.isNotEmpty)
+            'region_hint': regionHint,
+        },
+        options: Options(receiveTimeout: const Duration(seconds: 25)),
+      );
+
+      final data = response.data is Map<String, dynamic>
+          ? response.data as Map<String, dynamic>
+          : <String, dynamic>{};
+      final rawList = data['media'] as List<dynamic>? ?? const [];
+      final List<_ArchivalPlate> plates = [];
+      for (final item in rawList) {
+        if (item is Map<String, dynamic>) {
+          final plate = _ArchivalPlate.fromJson(item);
+          if (plate.imageUrl.isNotEmpty) {
+            plates.add(plate);
+          }
+        }
+      }
+      if (!mounted || _inspectedLocation?.id != loc.id) return;
+      setState(() {
+        _archivalPlates = plates;
+        _selectedPlateIndex = 0;
+        _syncPlateWithSelectedYear();
+      });
+      await _syncArchivalImageOverlay();
+    } catch (_) {
+      if (!mounted || _inspectedLocation?.id != loc.id) return;
+      setState(() => _archivalPlates = []);
+      await _clearArchivalImageOverlay();
+    } finally {
+      if (mounted && _inspectedLocation?.id == loc.id) {
+        setState(() => _isLoadingArchivalMedia = false);
+      }
+    }
+    await _updateArchivalCardScreenPosition();
+  }
+
+  Future<void> _clearArchivalImageOverlay() async {
+    final style = _mapboxMap?.style;
+    if (style == null) return;
+    if (await style.styleLayerExists(_archivalOverlayLayerId)) {
+      await style.removeStyleLayer(_archivalOverlayLayerId);
+    }
+    if (await style.styleSourceExists(_archivalOverlaySourceId)) {
+      await style.removeStyleSource(_archivalOverlaySourceId);
+    }
+  }
+
+  void _syncPlateWithSelectedYear() {
+    if (_archivalPlates.isEmpty) return;
+
+    final int year = _selectedYear.round();
+    final double normalized =
+        ((year - 1800) / (2026 - 1800)).clamp(0.0, 0.9999);
+    final int nextIndex = (normalized * _archivalPlates.length).floor();
+
+    _selectedPlateIndex = nextIndex.clamp(0, _archivalPlates.length - 1);
+  }
+
+  Future<void> _syncArchivalImageOverlay() async {
+    final style = _mapboxMap?.style;
+    final loc = _inspectedLocation;
+    if (style == null ||
+        loc == null ||
+        !_archivalOverlayEnabled ||
+        _activeRoute != null ||
+        _archivalPlates.isEmpty) {
+      await _clearArchivalImageOverlay();
+      await _updateArchivalCardScreenPosition();
+      return;
+    }
+
+    await _clearArchivalImageOverlay();
+    await _updateArchivalCardScreenPosition();
+  }
+
+  Future<void> _updateArchivalOverlayOpacity(double value) async {
+    final clamped = value.clamp(0.05, 1.0);
+    setState(() => _archivalOverlayOpacity = clamped);
+    final style = _mapboxMap?.style;
+    if (style != null && await style.styleLayerExists(_archivalOverlayLayerId)) {
+      await style.setStyleLayerProperty(
+        _archivalOverlayLayerId,
+        'raster-opacity',
+        clamped,
+      );
+    }
   }
 
   // Phase 2: 3-State 3D Extrusion Engine (Modern Ghost / Standing Heritage / Pre-Construction)
@@ -471,6 +704,7 @@ class _MapScreenState extends State<MapScreen> {
 
     await _syncAllPinsOnMap();
     await _syncTemporal3DExtrusions();
+    unawaited(_fetchArchivalMediaForLandmark(location));
 
     await _mapboxMap?.flyTo(
       CameraOptions(
@@ -485,7 +719,10 @@ class _MapScreenState extends State<MapScreen> {
   Future<void> _exitLandmarkInspection() async {
     setState(() {
       _inspectedLocation = null;
+      _archivalPlates = [];
+      _selectedPlateIndex = 0;
     });
+    await _clearArchivalImageOverlay();
     await _syncAllPinsOnMap();
     await _syncTemporal3DExtrusions();
   }
@@ -655,11 +892,15 @@ class _MapScreenState extends State<MapScreen> {
     FocusScope.of(context).unfocus();
     _searchController.clear();
 
+    await _clearArchivalImageOverlay();
+
     setState(() {
+      _archivalCardScreenOffset = null;
       _isRouting = true;
       _routeProfile = profile;
       _selectedNavIndex = 0;
       _inspectedLocation = null;
+      _archivalPlates = [];
       _searchResults = [];
       _isSearching = false;
     });
@@ -744,7 +985,6 @@ class _MapScreenState extends State<MapScreen> {
           .toList();
 
       await _setGlowingRouteGeoJson(routePositions);
-
 
       final isKnownPin =
           _lahoreHeritageSites.any((s) => s.id == destination.id) ||
@@ -1081,20 +1321,35 @@ class _MapScreenState extends State<MapScreen> {
 
       try {
         final proximity = await _getSearchProximity();
-        final response = await _dio.get(
+        final baseParams = <String, dynamic>{
+          'q': trimmed,
+          'access_token': _mapboxPublicToken,
+          'proximity': proximity,
+          'limit': 6,
+          'language': 'en',
+        };
+
+        var response = await _dio.get(
           'https://api.mapbox.com/search/searchbox/v1/forward',
           queryParameters: {
-            'q': trimmed,
-            'access_token': _mapboxPublicToken,
-            'proximity': proximity,
-            'limit': 6,
-            'language': 'en',
+            ...baseParams,
+            'country': 'PK',
           },
         );
 
+        var features = response.data['features'] as List<dynamic>? ?? [];
+
+        // Optional fallback: if nothing in Pakistan matches (e.g., "Taj Mahal"), retry globally
+        if (features.isEmpty) {
+          response = await _dio.get(
+            'https://api.mapbox.com/search/searchbox/v1/forward',
+            queryParameters: baseParams,
+          );
+          features = response.data['features'] as List<dynamic>? ?? [];
+        }
+
         if (!mounted || requestId != _searchRequestId) return;
 
-        final features = response.data['features'] as List<dynamic>? ?? [];
         final localNames = localMatches
             .map((m) => (m['text'] as String).toLowerCase())
             .toSet();
@@ -1297,7 +1552,107 @@ class _MapScreenState extends State<MapScreen> {
             onTapListener: (_) => _dismissSearchDropdown(),
             onStyleLoadedListener: (_) async {
               await _applyMapLightPreset(_nightMapMode);
-              if (_activeRoute != null) { await _syncAllPinsOnMap(); }
+              if (_activeRoute != null) {
+                await _syncAllPinsOnMap();
+              }
+            },
+            onCameraChangeListener: (cameraChangedEventData) {
+              _updateArchivalCardScreenPosition();
+            },
+          ),
+
+          if (_archivalOverlayEnabled &&
+            _inspectedLocation != null &&
+            _archivalPlates.isNotEmpty &&
+            _archivalCardScreenOffset != null)
+          Builder(
+            builder: (context) {
+              final plate = _archivalPlates[
+                  _selectedPlateIndex.clamp(0, _archivalPlates.length - 1)];
+              const double cardWidth = 190;
+              const double cardHeight = 124;
+
+              return Positioned(
+                left: _archivalCardScreenOffset!.dx - (cardWidth / 2),
+                top: _archivalCardScreenOffset!.dy - cardHeight - 36,
+                child: IgnorePointer(
+                  child: Opacity(
+                    opacity: _archivalOverlayOpacity.clamp(0.15, 1.0),
+                    child: Transform(
+                      alignment: Alignment.bottomCenter,
+                      transform: Matrix4.identity()
+                        ..setEntry(3, 2, 0.0014)
+                        ..rotateX(-0.14),
+                      child: Container(
+                        width: cardWidth,
+                        height: cardHeight,
+                        decoration: BoxDecoration(
+                          color: _themeSurface,
+                          borderRadius: BorderRadius.circular(14),
+                          border: Border.all(
+                            color: _terracottaHeritage,
+                            width: 2,
+                          ),
+                          boxShadow: const [
+                            BoxShadow(
+                              color: Colors.black54,
+                              blurRadius: 14,
+                              offset: Offset(0, 8),
+                            ),
+                          ],
+                        ),
+                        clipBehavior: Clip.antiAlias,
+                        child: Stack(
+                          fit: StackFit.expand,
+                          children: [
+                            Image.network(
+                              _proxiedImageUrl(plate.imageUrl),
+                              fit: BoxFit.cover,
+                              errorBuilder: (_, __, ___) => Container(
+                                color: _themeSurface,
+                                alignment: Alignment.center,
+                                child: Icon(
+                                  Icons.photo_outlined,
+                                  color: _themeRouteAccent,
+                                  size: 28,
+                                ),
+                              ),
+                            ),
+                            Positioned(
+                              left: 0,
+                              right: 0,
+                              bottom: 0,
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 8,
+                                  vertical: 5,
+                                ),
+                                decoration: const BoxDecoration(
+                                  gradient: LinearGradient(
+                                    begin: Alignment.topCenter,
+                                    end: Alignment.bottomCenter,
+                                    colors: [Colors.transparent, Colors.black87],
+                                  ),
+                                ),
+                                child: Text(
+                                  plate.title,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                    color: Colors.white,
+                                    fontSize: 10,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              );
             },
           ),
 
@@ -1672,6 +2027,11 @@ class _MapScreenState extends State<MapScreen> {
             ? _terracottaHeritage
             : _themeTextSecondary;
 
+    final activePlate = _archivalPlates.isNotEmpty
+        ? _archivalPlates[
+            _selectedPlateIndex.clamp(0, _archivalPlates.length - 1)]
+        : null;
+
     return Column(
       mainAxisSize: MainAxisSize.min,
       children: [
@@ -1758,7 +2118,7 @@ class _MapScreenState extends State<MapScreen> {
         else
           Container(
             margin: const EdgeInsets.fromLTRB(16, 0, 16, 10),
-            padding: const EdgeInsets.all(16),
+            padding: const EdgeInsets.all(14),
             decoration: BoxDecoration(
               color: _themeSurface.withValues(alpha: 0.96),
               borderRadius: BorderRadius.circular(22),
@@ -1804,6 +2164,28 @@ class _MapScreenState extends State<MapScreen> {
                       constraints:
                           const BoxConstraints(minWidth: 32, minHeight: 32),
                       padding: EdgeInsets.zero,
+                      tooltip: 'Toggle 3D Image Projection',
+                      onPressed: () async {
+                        setState(
+                          () => _archivalOverlayEnabled =
+                              !_archivalOverlayEnabled,
+                        );
+                        await _syncArchivalImageOverlay();
+                      },
+                      icon: Icon(
+                        _archivalOverlayEnabled
+                            ? Icons.photo_library
+                            : Icons.hide_image_outlined,
+                        color: _archivalOverlayEnabled
+                            ? _themeRouteAccent
+                            : _themeTextMuted,
+                        size: 20,
+                      ),
+                    ),
+                    IconButton(
+                      constraints:
+                          const BoxConstraints(minWidth: 32, minHeight: 32),
+                      padding: EdgeInsets.zero,
                       tooltip:
                           isBookmarked ? 'Remove Bookmark' : 'Save Bookmark',
                       onPressed: () {
@@ -1823,7 +2205,6 @@ class _MapScreenState extends State<MapScreen> {
                         size: 20,
                       ),
                     ),
-                    const SizedBox(width: 4),
                     IconButton(
                       constraints:
                           const BoxConstraints(minWidth: 32, minHeight: 32),
@@ -1839,12 +2220,12 @@ class _MapScreenState extends State<MapScreen> {
                     ),
                   ],
                 ),
-                const SizedBox(height: 10),
+                const SizedBox(height: 8),
                 Container(
                   width: double.infinity,
                   padding: const EdgeInsets.symmetric(
-                    horizontal: 12,
-                    vertical: 10,
+                    horizontal: 10,
+                    vertical: 8,
                   ),
                   decoration: BoxDecoration(
                     color: _themeBg.withValues(alpha: 0.85),
@@ -1855,31 +2236,76 @@ class _MapScreenState extends State<MapScreen> {
                   ),
                   child: Row(
                     children: [
-                      Icon(
-                        Icons.architecture_outlined,
-                        color: _themeRouteAccent,
-                        size: 26,
-                      ),
+                      if (_isLoadingArchivalMedia)
+                        SizedBox(
+                          width: 44,
+                          height: 44,
+                          child: Center(
+                            child: SizedBox(
+                              width: 20,
+                              height: 20,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 2,
+                                color: _themeRouteAccent,
+                              ),
+                            ),
+                          ),
+                        )
+                      else if (activePlate != null)
+                        ClipRRect(
+                          borderRadius: BorderRadius.circular(8),
+                          child: Image.network(
+                            _proxiedImageUrl(activePlate.thumbUrl),
+                            width: 48,
+                            height: 48,
+                            fit: BoxFit.cover,
+                            errorBuilder: (_, __, ___) => Container(
+                              width: 48,
+                              height: 48,
+                              color: _themeSurface,
+                              alignment: Alignment.center,
+                              child: Icon(
+                                Icons.architecture_outlined,
+                                color: _themeRouteAccent,
+                                size: 22,
+                              ),
+                            ),
+                          ),
+                        )
+                      else
+                        Icon(
+                          Icons.architecture_outlined,
+                          color: _themeRouteAccent,
+                          size: 26,
+                        ),
                       const SizedBox(width: 10),
                       Expanded(
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
                             Text(
-                              _getTemporalEraStateLabel(location),
+                              activePlate != null
+                                  ? activePlate.title
+                                  : _getTemporalEraStateLabel(location),
                               style: TextStyle(
                                 color: _themeRouteAccent,
                                 fontSize: 12,
                                 fontWeight: FontWeight.bold,
                               ),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
                             ),
                             const SizedBox(height: 2),
                             Text(
-                              'Archival photo plate pending • 3D massing active',
+                              activePlate != null
+                                  ? '${activePlate.badge} • 3D projection ${_archivalOverlayEnabled ? "ON" : "OFF"}'
+                                  : 'Archival photo plate pending • 3D massing active',
                               style: TextStyle(
                                 color: _themeTextSecondary,
                                 fontSize: 11,
                               ),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
                             ),
                           ],
                         ),
@@ -1887,7 +2313,38 @@ class _MapScreenState extends State<MapScreen> {
                     ],
                   ),
                 ),
-                const SizedBox(height: 10),
+                if (_archivalOverlayEnabled && activePlate != null) ...[
+                  const SizedBox(height: 4),
+                  Row(
+                    children: [
+                      Text(
+                        'Overlay',
+                        style: TextStyle(
+                          color: _themeTextSecondary,
+                          fontSize: 11,
+                        ),
+                      ),
+                      Expanded(
+                        child: Slider(
+                          min: 0.05,
+                          max: 1.0,
+                          value: _archivalOverlayOpacity,
+                          activeColor: _themeRouteAccent,
+                          inactiveColor: _themeBg,
+                          onChanged: _updateArchivalOverlayOpacity,
+                        ),
+                      ),
+                      Text(
+                        '${(_archivalOverlayOpacity * 100).round()}%',
+                        style: TextStyle(
+                          color: _themeTextMuted,
+                          fontSize: 11,
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+                const SizedBox(height: 6),
                 Text(
                   location.summary,
                   style: TextStyle(
@@ -1898,7 +2355,7 @@ class _MapScreenState extends State<MapScreen> {
                   maxLines: 3,
                   overflow: TextOverflow.ellipsis,
                 ),
-                const SizedBox(height: 12),
+                const SizedBox(height: 10),
                 SizedBox(
                   width: double.infinity,
                   child: ElevatedButton.icon(
@@ -2029,7 +2486,10 @@ class _MapScreenState extends State<MapScreen> {
                   divisions: 226,
                   value: _selectedYear,
                   onChanged: (val) {
-                    setState(() => _selectedYear = val);
+                    setState(() {
+                      _selectedYear = val;
+                      _syncPlateWithSelectedYear();
+                    });
                   },
                   onChangeEnd: (_) async {
                     await _syncTemporal3DExtrusions();
@@ -2607,6 +3067,7 @@ class _MapScreenState extends State<MapScreen> {
       ),
     );
   }
+
   Widget _buildSettingsOverlay() {
     return GestureDetector(
       behavior: HitTestBehavior.translucent,
