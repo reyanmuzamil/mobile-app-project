@@ -189,9 +189,11 @@ class _MapScreenState extends State<MapScreen> {
 
   static const String _mapboxPublicToken =
       String.fromEnvironment('MAPBOX_PUBLIC_TOKEN');
+
+  // Points directly to your live Render FastAPI v3.0.0 server
   static const String _backendBaseUrl = String.fromEnvironment(
     'BACKEND_BASE_URL',
-    defaultValue: 'http://10.0.2.2:8000',
+    defaultValue: 'https://mobile-app-project-dvnl.onrender.com',
   );
 
   static const String _archivalOverlaySourceId = 'she_archival_overlay_source';
@@ -328,10 +330,11 @@ class _MapScreenState extends State<MapScreen> {
   bool _ghostLayerEnabled = true;
   bool _isInspectionCardCollapsed = false;
 
-  // 3D Archival Image Overlay State
+  // 3D Archival Image Overlay State (Synced with Ghost Layer)
   bool _archivalOverlayEnabled = true;
-  double _archivalOverlayOpacity = 0.75;
+  double _archivalOverlayOpacity = 0.85;
   bool _isLoadingArchivalMedia = false;
+  String? _archivalError;
   List<_ArchivalPlate> _archivalPlates = [];
   int _selectedPlateIndex = 0;
 
@@ -422,49 +425,20 @@ class _MapScreenState extends State<MapScreen> {
   }
 
   String _proxiedImageUrl(String rawUrl) {
+    if (rawUrl.isEmpty) return '';
     final base = _backendBaseUrl.endsWith('/')
         ? _backendBaseUrl.substring(0, _backendBaseUrl.length - 1)
         : _backendBaseUrl;
     return '$base/image-proxy?url=${Uri.encodeQueryComponent(rawUrl)}';
   }
 
-  List<List<double?>> _deriveOverlayQuad(_MapLocation loc) {
-    if (loc.footprintPolygon.length >= 4) {
-      final pts = loc.footprintPolygon;
-      double minLng = pts.first[0];
-      double maxLng = pts.first[0];
-      double minLat = pts.first[1];
-      double maxLat = pts.first[1];
-      for (final p in pts) {
-        if (p.length >= 2) {
-          minLng = math.min(minLng, p[0]);
-          maxLng = math.max(maxLng, p[0]);
-          minLat = math.min(minLat, p[1]);
-          maxLat = math.max(maxLat, p[1]);
-        }
-      }
-      // [topLeft, topRight, bottomRight, bottomLeft] as [lon, lat]
-      return [
-        [minLng, maxLat],
-        [maxLng, maxLat],
-        [maxLng, minLat],
-        [minLng, minLat],
-      ];
-    }
-
-    const double dLng = 0.00045;
-    const double dLat = 0.00038;
-    return [
-      [loc.lng - dLng, loc.lat + dLat],
-      [loc.lng + dLng, loc.lat + dLat],
-      [loc.lng + dLng, loc.lat - dLat],
-      [loc.lng - dLng, loc.lat - dLat],
-    ];
-  }
-
-  Future<void> _fetchArchivalMediaForLandmark(_MapLocation loc) async {
+  Future<void> _fetchArchivalMediaForLandmark(
+    _MapLocation loc, {
+    bool forceRefresh = false,
+  }) async {
     setState(() {
       _isLoadingArchivalMedia = true;
+      _archivalError = null;
       _archivalPlates = [];
       _selectedPlateIndex = 0;
     });
@@ -476,19 +450,22 @@ class _MapScreenState extends State<MapScreen> {
 
       final cleanName = loc.name.split(',').first.trim();
       final parts = loc.name.split(',').map((e) => e.trim()).toList();
-      final regionHint = parts.length > 1 ? parts[1] : null;
+      final regionHint = parts.length > 1 ? parts[1] : 'Lahore';
 
       final response = await _dio.post(
         '$base/explore',
         data: {
           'name': cleanName,
-          'raw_name': loc.name,
           'lat': loc.lat,
           'lon': loc.lng,
-          if (regionHint != null && regionHint.isNotEmpty)
-            'region_hint': regionHint,
+          'region_hint': regionHint,
+          'media_filter': 'all',
+          'force_refresh': forceRefresh,
         },
-        options: Options(receiveTimeout: const Duration(seconds: 25)),
+        options: Options(
+          sendTimeout: const Duration(seconds: 20),
+          receiveTimeout: const Duration(seconds: 45),
+        ),
       );
 
       final data = response.data is Map<String, dynamic>
@@ -508,12 +485,28 @@ class _MapScreenState extends State<MapScreen> {
       setState(() {
         _archivalPlates = plates;
         _selectedPlateIndex = 0;
+        if (plates.isNotEmpty && plates.first.yearStart != null) {
+          _selectedYear =
+              plates.first.yearStart!.toDouble().clamp(1800.0, 2026.0);
+        }
         _syncPlateWithSelectedYear();
       });
       await _syncArchivalImageOverlay();
+    } on DioException catch (e) {
+      if (!mounted || _inspectedLocation?.id != loc.id) return;
+      setState(() {
+        _archivalPlates = [];
+        _archivalError = e.type == DioExceptionType.receiveTimeout
+            ? 'Server waking up on Render — tap refresh to retry.'
+            : 'Archive fetch error (${e.response?.statusCode ?? 'network'})';
+      });
+      await _clearArchivalImageOverlay();
     } catch (_) {
       if (!mounted || _inspectedLocation?.id != loc.id) return;
-      setState(() => _archivalPlates = []);
+      setState(() {
+        _archivalPlates = [];
+        _archivalError = 'Could not load museum records.';
+      });
       await _clearArchivalImageOverlay();
     } finally {
       if (mounted && _inspectedLocation?.id == loc.id) {
@@ -537,12 +530,21 @@ class _MapScreenState extends State<MapScreen> {
   void _syncPlateWithSelectedYear() {
     if (_archivalPlates.isEmpty) return;
 
-    final int year = _selectedYear.round();
-    final double normalized =
-        ((year - 1800) / (2026 - 1800)).clamp(0.0, 0.9999);
-    final int nextIndex = (normalized * _archivalPlates.length).floor();
+    final int targetYear = _selectedYear.round();
+    int bestIndex = 0;
+    int smallestDiff = 999999;
 
-    _selectedPlateIndex = nextIndex.clamp(0, _archivalPlates.length - 1);
+    for (int i = 0; i < _archivalPlates.length; i++) {
+      final plateYear = _archivalPlates[i].yearStart;
+      if (plateYear != null) {
+        final diff = (plateYear - targetYear).abs();
+        if (diff < smallestDiff) {
+          smallestDiff = diff;
+          bestIndex = i;
+        }
+      }
+    }
+    _selectedPlateIndex = bestIndex;
   }
 
   Future<void> _syncArchivalImageOverlay() async {
@@ -596,13 +598,11 @@ class _MapScreenState extends State<MapScreen> {
       }
     }
 
-    // Only render 3D extrusion for the currently inspected landmark when Ghost/3D overlay is ON
     final loc = _inspectedLocation;
     if (loc == null || !_ghostLayerEnabled) return;
 
     final int year = _selectedYear.round();
     if (year < loc.builtYear) {
-      // Pre-Construction Era: keep hidden
       return;
     }
 
@@ -628,7 +628,6 @@ class _MapScreenState extends State<MapScreen> {
     });
 
     if (year <= loc.demolitionYear) {
-      // Standing Heritage Era: solid terracotta 3D extrusion
       await style.addSource(
         GeoJsonSource(id: heritageSourceId, data: featureCollection),
       );
@@ -644,7 +643,6 @@ class _MapScreenState extends State<MapScreen> {
         ),
       );
     } else {
-      // Modern Era (year > demolitionYear): translucent cyan ghost wireframe
       await style.addSource(
         GeoJsonSource(id: ghostSourceId, data: featureCollection),
       );
@@ -700,6 +698,7 @@ class _MapScreenState extends State<MapScreen> {
       _activeRoute = null;
       _searchResults = [];
       _isSearching = false;
+      _archivalOverlayEnabled = _ghostLayerEnabled;
     });
 
     await _syncAllPinsOnMap();
@@ -721,10 +720,153 @@ class _MapScreenState extends State<MapScreen> {
       _inspectedLocation = null;
       _archivalPlates = [];
       _selectedPlateIndex = 0;
+      _archivalError = null;
     });
     await _clearArchivalImageOverlay();
     await _syncAllPinsOnMap();
     await _syncTemporal3DExtrusions();
+  }
+
+  void _openAskThePastSheet(_MapLocation location) {
+    final questionController = TextEditingController();
+    String answer = '';
+    List<String> citations = [];
+    bool isAsking = false;
+
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: _themeBg,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+      ),
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setModalState) {
+          Future<void> askBackend() async {
+            final q = questionController.text.trim();
+            if (q.isEmpty) return;
+            setModalState(() {
+              isAsking = true;
+              answer = '';
+              citations = [];
+            });
+            try {
+              final base = _backendBaseUrl.endsWith('/')
+                  ? _backendBaseUrl.substring(0, _backendBaseUrl.length - 1)
+                  : _backendBaseUrl;
+              final res = await _dio.post(
+                '$base/ask',
+                data: {
+                  'landmark_name': location.name.split(',').first.trim(),
+                  'lat': location.lat,
+                  'lon': location.lng,
+                  'question': q,
+                  'era_filter': _selectedYear.round(),
+                },
+              );
+              final data = res.data as Map<String, dynamic>;
+              setModalState(() {
+                answer =
+                    data['answer']?.toString() ?? 'No archival answer found.';
+                citations = List<String>.from(data['citations'] ?? const []);
+                isAsking = false;
+              });
+            } catch (e) {
+              setModalState(() {
+                answer = 'Could not reach Time-Lens AI: $e';
+                isAsking = false;
+              });
+            }
+          }
+
+          return Padding(
+            padding: EdgeInsets.only(
+              left: 20,
+              right: 20,
+              top: 18,
+              bottom: MediaQuery.of(ctx).viewInsets.bottom + 24,
+            ),
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    'Ask the Past • ${location.name}',
+                    style: TextStyle(
+                      color: _themeRouteAccent,
+                      fontSize: 16,
+                      fontWeight: FontWeight.bold,
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: TextField(
+                          controller: questionController,
+                          style: TextStyle(color: _themeTextPrimary),
+                          decoration: InputDecoration(
+                            hintText: 'Ask about builders, architecture, era...',
+                            hintStyle:
+                                TextStyle(color: _themeTextMuted, fontSize: 13),
+                            filled: true,
+                            fillColor: _themeSurface,
+                            border: OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(14),
+                              borderSide: BorderSide.none,
+                            ),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      IconButton.filled(
+                        style: IconButton.styleFrom(
+                          backgroundColor: _themeRouteAccent,
+                          foregroundColor:
+                              _nightMapMode ? _bgDark : Colors.white,
+                        ),
+                        onPressed: isAsking ? null : askBackend,
+                        icon: const Icon(Icons.send),
+                      ),
+                    ],
+                  ),
+                  if (isAsking)
+                    Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 18),
+                      child: Center(
+                        child:
+                            CircularProgressIndicator(color: _themeRouteAccent),
+                      ),
+                    ),
+                  if (answer.isNotEmpty) ...[
+                    const SizedBox(height: 14),
+                    Text(
+                      answer,
+                      style: TextStyle(
+                        color: _themeTextPrimary,
+                        fontSize: 13.5,
+                        height: 1.45,
+                      ),
+                    ),
+                    if (citations.isNotEmpty) ...[
+                      const SizedBox(height: 8),
+                      Text(
+                        'Source: ${citations.first}',
+                        style: TextStyle(
+                          color: _themeAccent,
+                          fontSize: 11.5,
+                        ),
+                      ),
+                    ],
+                  ],
+                ],
+              ),
+            ),
+          );
+        },
+      ),
+    );
   }
 
   Future<void> _setRouteDestinationDot(Position? destination) async {
@@ -1058,7 +1200,8 @@ class _MapScreenState extends State<MapScreen> {
   Future<void> _startLiveNavigation(_RouteSummary route) async {
     final pos = await _resolveUserCoordinates();
     if (pos == null) {
-      _showSnack('Enable GPS permissions to start live turn-by-turn navigation.');
+      _showSnack(
+          'Enable GPS permissions to start live turn-by-turn navigation.');
       return;
     }
 
@@ -1339,7 +1482,6 @@ class _MapScreenState extends State<MapScreen> {
 
         var features = response.data['features'] as List<dynamic>? ?? [];
 
-        // Optional fallback: if nothing in Pakistan matches (e.g., "Taj Mahal"), retry globally
         if (features.isEmpty) {
           response = await _dio.get(
             'https://api.mapbox.com/search/searchbox/v1/forward',
@@ -1407,15 +1549,15 @@ class _MapScreenState extends State<MapScreen> {
     final searchedLocation = _MapLocation(
       id: 'search_${lng}_$lat',
       name: name,
-      subtitle: 'Search Destination • Lahore',
+      subtitle: 'Search Destination • Heritage Explorer',
       lng: lng,
       lat: lat,
       summary: fullPlace.isEmpty
           ? 'Selected destination on the Spatial Heritage Explorer 3D map.'
           : fullPlace,
-      builtYear: 1900,
+      builtYear: 1850,
       demolitionYear: 9999,
-      eraBadge: 'Neutral',
+      eraBadge: 'Archival photos available',
     );
 
     setState(() {
@@ -1485,7 +1627,7 @@ class _MapScreenState extends State<MapScreen> {
             ),
             const SizedBox(height: 4),
             Text(
-              'Spatial Heritage Explorer • Tap any pin for Time-Travel Inspection',
+              'Spatial Heritage Explorer • Tap any landmark for Time-Travel Inspection',
               style: TextStyle(color: _themeTextSecondary, fontSize: 12),
             ),
             const SizedBox(height: 24),
@@ -1556,105 +1698,143 @@ class _MapScreenState extends State<MapScreen> {
                 await _syncAllPinsOnMap();
               }
             },
-            onCameraChangeListener: (cameraChangedEventData) {
+            onCameraChangeListener: (_) {
               _updateArchivalCardScreenPosition();
             },
           ),
 
-          if (_archivalOverlayEnabled &&
-            _inspectedLocation != null &&
-            _archivalPlates.isNotEmpty &&
-            _archivalCardScreenOffset != null)
-          Builder(
-            builder: (context) {
-              final plate = _archivalPlates[
-                  _selectedPlateIndex.clamp(0, _archivalPlates.length - 1)];
-              const double cardWidth = 190;
-              const double cardHeight = 124;
+          // Floating 3D Ghost Layer Archival Image Card anchored over the Landmark
+          if (_ghostLayerEnabled &&
+              _archivalOverlayEnabled &&
+              _inspectedLocation != null &&
+              _archivalPlates.isNotEmpty &&
+              _archivalCardScreenOffset != null)
+            Builder(
+              builder: (context) {
+                final plate = _archivalPlates[
+                    _selectedPlateIndex.clamp(0, _archivalPlates.length - 1)];
+                const double cardWidth = 215;
+                const double cardHeight = 142;
 
-              return Positioned(
-                left: _archivalCardScreenOffset!.dx - (cardWidth / 2),
-                top: _archivalCardScreenOffset!.dy - cardHeight - 36,
-                child: IgnorePointer(
-                  child: Opacity(
-                    opacity: _archivalOverlayOpacity.clamp(0.15, 1.0),
-                    child: Transform(
-                      alignment: Alignment.bottomCenter,
-                      transform: Matrix4.identity()
-                        ..setEntry(3, 2, 0.0014)
-                        ..rotateX(-0.14),
-                      child: Container(
-                        width: cardWidth,
-                        height: cardHeight,
-                        decoration: BoxDecoration(
-                          color: _themeSurface,
-                          borderRadius: BorderRadius.circular(14),
-                          border: Border.all(
-                            color: _terracottaHeritage,
-                            width: 2,
+                return Positioned(
+                  left: _archivalCardScreenOffset!.dx - (cardWidth / 2),
+                  top: _archivalCardScreenOffset!.dy - cardHeight - 36,
+                  child: IgnorePointer(
+                    child: Opacity(
+                      opacity: _archivalOverlayOpacity.clamp(0.15, 1.0),
+                      child: Transform(
+                        alignment: Alignment.bottomCenter,
+                        transform: Matrix4.identity()
+                          ..setEntry(3, 2, 0.0014)
+                          ..rotateX(-0.14),
+                        child: Container(
+                          width: cardWidth,
+                          height: cardHeight,
+                          decoration: BoxDecoration(
+                            color: _themeSurface,
+                            borderRadius: BorderRadius.circular(14),
+                            border: Border.all(
+                              color: _terracottaHeritage,
+                              width: 2,
+                            ),
+                            boxShadow: const [
+                              BoxShadow(
+                                color: Colors.black54,
+                                blurRadius: 14,
+                                offset: Offset(0, 8),
+                              ),
+                            ],
                           ),
-                          boxShadow: const [
-                            BoxShadow(
-                              color: Colors.black54,
-                              blurRadius: 14,
-                              offset: Offset(0, 8),
-                            ),
-                          ],
-                        ),
-                        clipBehavior: Clip.antiAlias,
-                        child: Stack(
-                          fit: StackFit.expand,
-                          children: [
-                            Image.network(
-                              _proxiedImageUrl(plate.imageUrl),
-                              fit: BoxFit.cover,
-                              errorBuilder: (_, __, ___) => Container(
-                                color: _themeSurface,
-                                alignment: Alignment.center,
-                                child: Icon(
-                                  Icons.photo_outlined,
-                                  color: _themeRouteAccent,
-                                  size: 28,
-                                ),
-                              ),
-                            ),
-                            Positioned(
-                              left: 0,
-                              right: 0,
-                              bottom: 0,
-                              child: Container(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 8,
-                                  vertical: 5,
-                                ),
-                                decoration: const BoxDecoration(
-                                  gradient: LinearGradient(
-                                    begin: Alignment.topCenter,
-                                    end: Alignment.bottomCenter,
-                                    colors: [Colors.transparent, Colors.black87],
-                                  ),
-                                ),
-                                child: Text(
-                                  plate.title,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: const TextStyle(
-                                    color: Colors.white,
-                                    fontSize: 10,
-                                    fontWeight: FontWeight.w600,
+                          clipBehavior: Clip.antiAlias,
+                          child: Stack(
+                            fit: StackFit.expand,
+                            children: [
+                              Image.network(
+                                _proxiedImageUrl(plate.imageUrl),
+                                fit: BoxFit.cover,
+                                loadingBuilder: (ctx, child, progress) {
+                                  if (progress == null) return child;
+                                  return Center(
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2,
+                                      color: _themeRouteAccent,
+                                    ),
+                                  );
+                                },
+                                errorBuilder: (_, __, ___) => Container(
+                                  color: _themeSurface,
+                                  alignment: Alignment.center,
+                                  child: Icon(
+                                    Icons.photo_outlined,
+                                    color: _themeRouteAccent,
+                                    size: 28,
                                   ),
                                 ),
                               ),
-                            ),
-                          ],
+                              Positioned(
+                                top: 6,
+                                left: 6,
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 6,
+                                    vertical: 2,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: Colors.black.withValues(alpha: 0.72),
+                                    borderRadius: BorderRadius.circular(6),
+                                  ),
+                                  child: Text(
+                                    plate.yearStart != null
+                                        ? '${plate.badge} • ${plate.yearStart}'
+                                        : plate.badge,
+                                    style: const TextStyle(
+                                      color: Colors.amberAccent,
+                                      fontSize: 9.5,
+                                      fontWeight: FontWeight.bold,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                              Positioned(
+                                left: 0,
+                                right: 0,
+                                bottom: 0,
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 8,
+                                    vertical: 5,
+                                  ),
+                                  decoration: const BoxDecoration(
+                                    gradient: LinearGradient(
+                                      begin: Alignment.topCenter,
+                                      end: Alignment.bottomCenter,
+                                      colors: [
+                                        Colors.transparent,
+                                        Colors.black87
+                                      ],
+                                    ),
+                                  ),
+                                  child: Text(
+                                    plate.title,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                      color: Colors.white,
+                                      fontSize: 10,
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
                         ),
                       ),
                     ),
                   ),
-                ),
-              );
-            },
-          ),
+                );
+              },
+            ),
 
           // 2. Saved or Settings Overlays
           if (_selectedNavIndex == 1 && inspected == null) _buildSavedOverlay(),
@@ -1685,8 +1865,9 @@ class _MapScreenState extends State<MapScreen> {
               child: Column(
                 children: [
                   _buildMapControlButton(
-                    tooltip:
-                        _is3DTilt ? 'Switch to 2D Top View' : 'Switch to 3D Tilt',
+                    tooltip: _is3DTilt
+                        ? 'Switch to 2D Top View'
+                        : 'Switch to 3D Tilt',
                     onTap: _toggle3DTilt,
                     child: Text(
                       _is3DTilt ? '3D' : '2D',
@@ -1798,7 +1979,6 @@ class _MapScreenState extends State<MapScreen> {
     );
   }
 
-  // Phase 2: Landmark Inspection Top Bar (`← [Site Name, Lahore]` + `Share`)
   Widget _buildInspectionTopBar(_MapLocation location) {
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
@@ -1823,7 +2003,7 @@ class _MapScreenState extends State<MapScreen> {
           ),
           Expanded(
             child: Text(
-              '${location.name}, Lahore',
+              location.name,
               style: TextStyle(
                 color: _themeTextPrimary,
                 fontSize: 15,
@@ -1834,10 +2014,16 @@ class _MapScreenState extends State<MapScreen> {
             ),
           ),
           IconButton(
+            tooltip: 'Refresh from Museums',
+            onPressed: () =>
+                _fetchArchivalMediaForLandmark(location, forceRefresh: true),
+            icon: Icon(Icons.refresh, color: _themeAccent, size: 20),
+          ),
+          IconButton(
             tooltip: 'Share Landmark Snapshot',
             onPressed: () async {
               final shareText =
-                  '${location.name}, Lahore (${_selectedYear.round()}) — ${location.summary}';
+                  '${location.name} (${_selectedYear.round()}) — ${location.summary}';
               await Clipboard.setData(ClipboardData(text: shareText));
               _showSnack('Copied landmark details to clipboard');
             },
@@ -2017,7 +2203,6 @@ class _MapScreenState extends State<MapScreen> {
     );
   }
 
-  // Phase 2: Floating #23395B Historical Description & Archival Preview Card + Temporal Scrubber Dock
   Widget _buildLandmarkInspectionBottomStack(_MapLocation location) {
     final isBookmarked = _bookmarkedIds.contains(location.id);
     final int year = _selectedYear.round();
@@ -2151,7 +2336,9 @@ class _MapScreenState extends State<MapScreen> {
                         ),
                       ),
                       child: Text(
-                        location.eraBadge,
+                        activePlate != null
+                            ? '${activePlate.badge} (${_selectedPlateIndex + 1}/${_archivalPlates.length})'
+                            : location.eraBadge,
                         style: TextStyle(
                           color: badgeColor,
                           fontSize: 11,
@@ -2166,10 +2353,11 @@ class _MapScreenState extends State<MapScreen> {
                       padding: EdgeInsets.zero,
                       tooltip: 'Toggle 3D Image Projection',
                       onPressed: () async {
-                        setState(
-                          () => _archivalOverlayEnabled =
-                              !_archivalOverlayEnabled,
-                        );
+                        setState(() {
+                          _archivalOverlayEnabled = !_archivalOverlayEnabled;
+                          _ghostLayerEnabled = _archivalOverlayEnabled;
+                        });
+                        await _syncTemporal3DExtrusions();
                         await _syncArchivalImageOverlay();
                       },
                       icon: Icon(
@@ -2238,8 +2426,8 @@ class _MapScreenState extends State<MapScreen> {
                     children: [
                       if (_isLoadingArchivalMedia)
                         SizedBox(
-                          width: 44,
-                          height: 44,
+                          width: 48,
+                          height: 48,
                           child: Center(
                             child: SizedBox(
                               width: 20,
@@ -2286,7 +2474,8 @@ class _MapScreenState extends State<MapScreen> {
                             Text(
                               activePlate != null
                                   ? activePlate.title
-                                  : _getTemporalEraStateLabel(location),
+                                  : (_archivalError ??
+                                      _getTemporalEraStateLabel(location)),
                               style: TextStyle(
                                 color: _themeRouteAccent,
                                 fontSize: 12,
@@ -2298,8 +2487,8 @@ class _MapScreenState extends State<MapScreen> {
                             const SizedBox(height: 2),
                             Text(
                               activePlate != null
-                                  ? '${activePlate.badge} • 3D projection ${_archivalOverlayEnabled ? "ON" : "OFF"}'
-                                  : 'Archival photo plate pending • 3D massing active',
+                                  ? '${activePlate.attribution} • Ghost ${_ghostLayerEnabled ? "ON" : "OFF"}'
+                                  : 'Connecting to V&A, Met & Harvard archives...',
                               style: TextStyle(
                                 color: _themeTextSecondary,
                                 fontSize: 11,
@@ -2310,6 +2499,31 @@ class _MapScreenState extends State<MapScreen> {
                           ],
                         ),
                       ),
+                      if (_archivalPlates.length > 1)
+                        IconButton(
+                          constraints:
+                              const BoxConstraints(minWidth: 32, minHeight: 32),
+                          padding: EdgeInsets.zero,
+                          tooltip: 'Next Museum Plate',
+                          onPressed: () {
+                            setState(() {
+                              _selectedPlateIndex = (_selectedPlateIndex + 1) %
+                                  _archivalPlates.length;
+                              final nextYear =
+                                  _archivalPlates[_selectedPlateIndex]
+                                      .yearStart;
+                              if (nextYear != null) {
+                                _selectedYear =
+                                    nextYear.toDouble().clamp(1800.0, 2026.0);
+                              }
+                            });
+                            _updateArchivalCardScreenPosition();
+                          },
+                          icon: Icon(
+                            Icons.chevron_right,
+                            color: _themeRouteAccent,
+                          ),
+                        ),
                     ],
                   ),
                 ),
@@ -2326,7 +2540,7 @@ class _MapScreenState extends State<MapScreen> {
                       ),
                       Expanded(
                         child: Slider(
-                          min: 0.05,
+                          min: 0.15,
                           max: 1.0,
                           value: _archivalOverlayOpacity,
                           activeColor: _themeRouteAccent,
@@ -2356,27 +2570,55 @@ class _MapScreenState extends State<MapScreen> {
                   overflow: TextOverflow.ellipsis,
                 ),
                 const SizedBox(height: 10),
-                SizedBox(
-                  width: double.infinity,
-                  child: ElevatedButton.icon(
-                    style: ElevatedButton.styleFrom(
-                      backgroundColor: _themeRouteAccent,
-                      foregroundColor: _nightMapMode ? _bgDark : Colors.white,
-                      padding: const EdgeInsets.symmetric(vertical: 11),
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(14),
+                Row(
+                  children: [
+                    Expanded(
+                      flex: 3,
+                      child: ElevatedButton.icon(
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: _themeRouteAccent,
+                          foregroundColor:
+                              _nightMapMode ? _bgDark : Colors.white,
+                          padding: const EdgeInsets.symmetric(vertical: 11),
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(14),
+                          ),
+                        ),
+                        onPressed: () => _buildRouteToLocation(location),
+                        icon: const Icon(Icons.directions, size: 18),
+                        label: const Text(
+                          'Directions & ETA',
+                          style: TextStyle(
+                            fontWeight: FontWeight.bold,
+                            fontSize: 13,
+                          ),
+                        ),
                       ),
                     ),
-                    onPressed: () => _buildRouteToLocation(location),
-                    icon: const Icon(Icons.directions, size: 18),
-                    label: const Text(
-                      'Directions & ETA',
-                      style: TextStyle(
-                        fontWeight: FontWeight.bold,
-                        fontSize: 13,
+                    const SizedBox(width: 8),
+                    Expanded(
+                      flex: 2,
+                      child: OutlinedButton.icon(
+                        style: OutlinedButton.styleFrom(
+                          foregroundColor: _themeRouteAccent,
+                          side: BorderSide(color: _themeRouteAccent),
+                          padding: const EdgeInsets.symmetric(vertical: 11),
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(14),
+                          ),
+                        ),
+                        onPressed: () => _openAskThePastSheet(location),
+                        icon: const Icon(Icons.auto_awesome, size: 16),
+                        label: const Text(
+                          'Ask Past',
+                          style: TextStyle(
+                            fontWeight: FontWeight.bold,
+                            fontSize: 13,
+                          ),
+                        ),
                       ),
                     ),
-                  ),
+                  ],
                 ),
               ],
             ),
@@ -2422,8 +2664,13 @@ class _MapScreenState extends State<MapScreen> {
                   const Spacer(),
                   GestureDetector(
                     onTap: () async {
-                      setState(() => _ghostLayerEnabled = !_ghostLayerEnabled);
+                      final nextState = !_ghostLayerEnabled;
+                      setState(() {
+                        _ghostLayerEnabled = nextState;
+                        _archivalOverlayEnabled = nextState;
+                      });
                       await _syncTemporal3DExtrusions();
+                      await _syncArchivalImageOverlay();
                     },
                     child: Container(
                       padding: const EdgeInsets.symmetric(
@@ -2752,7 +2999,6 @@ class _MapScreenState extends State<MapScreen> {
                 ),
               ),
               const SizedBox(width: 6),
-              // Start / End Trip Button
               ElevatedButton.icon(
                 style: ElevatedButton.styleFrom(
                   backgroundColor:
@@ -3165,7 +3411,7 @@ class _MapScreenState extends State<MapScreen> {
                           ),
                         ),
                         subtitle: Text(
-                          'Show translucent cyan massing for demolished sites',
+                          'Show translucent cyan massing & archival plates',
                           style: TextStyle(
                             color: _themeTextSecondary,
                             fontSize: 12,
@@ -3174,8 +3420,12 @@ class _MapScreenState extends State<MapScreen> {
                         activeThumbColor: _themeRouteAccent,
                         value: _ghostLayerEnabled,
                         onChanged: (val) async {
-                          setState(() => _ghostLayerEnabled = val);
+                          setState(() {
+                            _ghostLayerEnabled = val;
+                            _archivalOverlayEnabled = val;
+                          });
                           await _syncTemporal3DExtrusions();
+                          await _syncArchivalImageOverlay();
                         },
                       ),
                     ],
