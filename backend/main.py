@@ -24,7 +24,7 @@ missing_vars = [v for v in REQUIRED_VARS if not os.environ.get(v)]
 if missing_vars:
     raise RuntimeError(f"Missing required environment variables: {', '.join(missing_vars)}")
 
-app = FastAPI(title="ChronoScape 3D Backend", version="2.2.0")
+app = FastAPI(title="ChronoScape 3D Backend", version="2.3.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -49,9 +49,11 @@ HEADERS = {
 }
 wikipedia.set_user_agent(HEADERS["User-Agent"])
 
+# Keep aliases specific to the LANDMARK itself (never bare city names)
 HISTORICAL_ALIASES = {
-    "Badshahi Mosque": ["Badshahi Masjid", "Badshahi Mosque", "Mosque Lahore"],
-    "Lahore Fort": ["Lahore Fort", "Fort of Lahore", "Citadel Lahoar"],
+    "Badshahi Mosque": ["Badshahi Mosque", "Badshahi Masjid", "Badshahi Lahore"],
+    "Lahore Fort": ["Lahore Fort", "Shahi Qila", "Alamgiri Gate"],
+    "Wazir Khan Mosque": ["Wazir Khan Mosque", "Masjid Wazir Khan"],
     "Baltit Fort": ["Baltit Fort", "Baltit Hunza", "Kanjut Fort"],
     "Altit Fort": ["Altit Fort", "Altit Hunza"],
     "Shigar Fort": ["Shigar Fort", "Shigar Baltistan"],
@@ -60,18 +62,10 @@ HISTORICAL_ALIASES = {
 }
 
 COLONIAL_TERM_MAP = {
-    "hunza": ["Kanjut", "Hunza"],
-    "baltit": ["Baltit", "Kanjut", "Hunza"],
-    "altit": ["Altit", "Hunza"],
-    "skardu": ["Skardo", "Baltistan", "Skardu"],
-    "shigar": ["Shigar", "Baltistan"],
-    "khaplu": ["Khapalu", "Baltistan", "Khaplu"],
-    "gilgit": ["Gilgit", "Dardistan"],
-    "chitral": ["Chitral", "Kashkar"],
-    "swat": ["Swat", "Udyana"],
-    "lahore": ["Lahore", "Lahoar"],
-    "peshawar": ["Peshawar", "Peshawur"],
-    "attabad": ["Attabad", "Hunza Valley", "Gojal"],
+    "baltit": ["Baltit Fort", "Kanjut Fort"],
+    "altit": ["Altit Fort"],
+    "shigar": ["Shigar Fort"],
+    "khaplu": ["Khaplu Palace", "Khapalu"],
 }
 
 REGIONAL_FALLBACKS = {
@@ -85,6 +79,14 @@ REGIONAL_FALLBACKS = {
     "Eiffel Tower": "Paris",
     "Colosseum": "Rome",
     "Taj Mahal": "Agra",
+}
+
+GENERIC_STOPWORDS = {
+    "the", "of", "in", "at", "and", "old", "new", "city",
+    "mosque", "masjid", "fort", "palace", "lake", "valley",
+    "pass", "monument", "temple", "tomb", "gate", "hall",
+    "pavilion", "lahore", "karachi", "islamabad", "pakistan",
+    "india", "punjab", "citadel", "shahi", "qila",
 }
 
 supabase_client: Client = create_client(
@@ -103,6 +105,8 @@ class ExploreRequest(BaseModel):
     lon: float
     region_hint: Optional[str] = None
     wikidata_id: Optional[str] = None
+    media_filter: Optional[str] = "all"
+    force_refresh: bool = False
 
 
 class AskRequest(BaseModel):
@@ -114,7 +118,7 @@ class AskRequest(BaseModel):
 
 
 # ==========================================
-# HELPER & ALIAS GENERATOR FUNCTIONS
+# HELPER & RELEVANCE FILTER FUNCTIONS
 # ==========================================
 def clean_html(raw_html: str) -> str:
     if not raw_html:
@@ -136,19 +140,9 @@ def first_item(val, default=""):
 
 
 def generate_search_aliases(landmark_name: str) -> list[str]:
-    """Generates exact, simplified, and colonial/historical aliases for both archives & RAG AI."""
     aliases = list(HISTORICAL_ALIASES.get(landmark_name, [landmark_name]))
     if landmark_name not in aliases:
         aliases.insert(0, landmark_name)
-
-    stripped = re.sub(
-        r"\b(Fort|Palace|Lake|Mosque|Masjid|Valley|Pass|Monument|Temple|Tomb)\b",
-        "",
-        landmark_name,
-        flags=re.IGNORECASE,
-    ).strip()
-    if stripped and len(stripped) > 3 and stripped not in aliases:
-        aliases.append(stripped)
 
     lower_name = landmark_name.lower()
     for key, variants in COLONIAL_TERM_MAP.items():
@@ -157,7 +151,33 @@ def generate_search_aliases(landmark_name: str) -> list[str]:
                 if v not in aliases:
                     aliases.append(v)
 
-    return aliases[:5]
+    return aliases[:4]
+
+
+def get_distinctive_keywords(landmark_name: str) -> list[str]:
+    aliases = generate_search_aliases(landmark_name)
+    keywords = set()
+    for alias in aliases:
+        # Remove parenthetical notes like "(Shahi Qila)"
+        clean = re.sub(r"\(.*?\)", "", alias).lower()
+        for word in re.findall(r"[a-z]{4,}", clean):
+            if word not in GENERIC_STOPWORDS:
+                keywords.add(word)
+    if not keywords:
+        clean = re.sub(r"\(.*?\)", "", landmark_name).lower()
+        for word in re.findall(r"[a-z]{4,}", clean):
+            keywords.add(word)
+    return list(keywords)
+
+
+def is_relevant_to_landmark(item: dict, landmark_name: str) -> bool:
+    """Rejects unrelated city-wide images like 'A Sweetmeat-seller of Lahore'."""
+    haystack = f"{item.get('title', '')} {item.get('description', '')}".lower()
+    exact_name = re.sub(r"\(.*?\)", "", landmark_name).strip().lower()
+    if exact_name and exact_name in haystack:
+        return True
+    keywords = get_distinctive_keywords(landmark_name)
+    return any(kw in haystack for kw in keywords)
 
 
 def get_embeddings_batch(texts: list[str]) -> list[list[float]]:
@@ -188,14 +208,14 @@ def get_embeddings_batch(texts: list[str]) -> list[list[float]]:
 # ==========================================
 # ALL 7 ARCHIVE FETCHERS
 # ==========================================
-def fetch_wikimedia_tier1(landmark_name: str, lat: float, lon: float, limit: int = 8) -> list[dict]:
+def fetch_wikimedia_tier1(landmark_name: str, lat: float, lon: float, limit: int = 12) -> list[dict]:
     results = []
     try:
         params = {
             "action": "query",
             "generator": "geosearch",
             "ggscoord": f"{lat}|{lon}",
-            "ggsradius": 500,
+            "ggsradius": 400,
             "ggsnamespace": 6,
             "ggslimit": limit,
             "prop": "imageinfo",
@@ -215,7 +235,7 @@ def fetch_wikimedia_tier1(landmark_name: str, lat: float, lon: float, limit: int
             ext = info.get("extmetadata", {})
             raw_title = ext.get("ObjectName", {}).get("value") or page.get("title", "").replace("File:", "")
             raw_desc = ext.get("ImageDescription", {}).get("value", "")
-            year = extract_year(ext.get("DateTimeOriginal", {}).get("value", ""))
+            year = extract_year(ext.get("DateTimeOriginal", {}).get("value", "")) or extract_year(raw_title)
             results.append({
                 "source": "wikimedia",
                 "source_id": f"geo_{page_id}",
@@ -237,7 +257,7 @@ def fetch_wikimedia_tier1(landmark_name: str, lat: float, lon: float, limit: int
     return results
 
 
-def fetch_wikimedia_text(query: str, limit: int = 6) -> list[dict]:
+def fetch_wikimedia_text(query: str, limit: int = 12) -> list[dict]:
     results = []
     try:
         params = {
@@ -263,7 +283,7 @@ def fetch_wikimedia_text(query: str, limit: int = 6) -> list[dict]:
             ext = info.get("extmetadata", {})
             raw_title = ext.get("ObjectName", {}).get("value") or page.get("title", "").replace("File:", "")
             raw_desc = ext.get("ImageDescription", {}).get("value", "")
-            year = extract_year(ext.get("DateTimeOriginal", {}).get("value", ""))
+            year = extract_year(ext.get("DateTimeOriginal", {}).get("value", "")) or extract_year(raw_title)
             results.append({
                 "source": "wikimedia",
                 "source_id": f"txt_{page_id}",
@@ -511,14 +531,12 @@ def fetch_harvard(query: str, limit: int = 6) -> list[dict]:
                     image_url = images[0].get("baseimageurl")
             if not image_url:
                 continue
-
             obj_id = str(rec.get("id") or rec.get("objectnumber") or image_url[-25:])
             people = rec.get("people") or []
             artist = people[0].get("name") if people else "Harvard Art Museums"
             year = extract_year(str(rec.get("dated", "")))
             desc_parts = [rec.get("classification", ""), rec.get("medium", ""), rec.get("dated", "")]
             desc = " | ".join([p for p in desc_parts if p])
-
             results.append({
                 "source": "harvard",
                 "source_id": obj_id,
@@ -541,14 +559,16 @@ def fetch_harvard(query: str, limit: int = 6) -> list[dict]:
 
 
 # ==========================================
-# 4-TIER FALLBACK PIPELINE & ALIAS-AWARE WIKIPEDIA CHUNKER
+# STRICT LANDMARK-MATCHED MEDIA PIPELINE
 # ==========================================
 def fetch_media_4_tier(landmark_name: str, lat: float, lon: float, region_hint: Optional[str] = None) -> tuple[list[dict], str]:
     all_items = []
     seen = set()
 
-    def _add(items: list[dict], override_badge: str = None, is_regional: bool = False):
+    def _add(items: list[dict], require_relevance: bool = True, override_badge: str = None, is_regional: bool = False):
         for it in items:
+            if require_relevance and not is_relevant_to_landmark(it, landmark_name):
+                continue
             key = (it["source"], it["source_id"])
             if key in seen:
                 continue
@@ -560,29 +580,31 @@ def fetch_media_4_tier(landmark_name: str, lat: float, lon: float, region_hint: 
                 it["confidence"] = 0.65
             all_items.append(it)
 
-    # Tier 1: Exact 500m Geosearch + Europeana
-    _add(fetch_wikimedia_tier1(landmark_name, lat, lon) + fetch_europeana_tier1(landmark_name))
-    if len(all_items) >= 3:
-        return all_items, "Exact landmark archival records loaded."
-
-    # Tier 2: Parallel Multi-Archive Search with Generated Aliases
+    # Always run Tier 1 + Tier 2 together so we collect photos across multiple decades
     aliases = generate_search_aliases(landmark_name)
-    with ThreadPoolExecutor(max_workers=6) as pool:
-        futures = []
-        for alias in aliases[:3]:
-            futures.append(pool.submit(fetch_wikimedia_text, alias, 4))
-            futures.append(pool.submit(fetch_vam, alias, 4))
-            futures.append(pool.submit(fetch_loc, alias, 4))
-            futures.append(pool.submit(fetch_internet_archive, alias, 4))
-            futures.append(pool.submit(fetch_smithsonian, alias, 4))
-            futures.append(pool.submit(fetch_harvard, alias, 4))
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        futures = [
+            pool.submit(fetch_wikimedia_tier1, landmark_name, lat, lon, 12),
+            pool.submit(fetch_europeana_tier1, landmark_name, 8),
+        ]
+        for alias in aliases[:2]:
+            futures.append(pool.submit(fetch_wikimedia_text, alias, 12))
+            futures.append(pool.submit(fetch_vam, alias, 6))
+            futures.append(pool.submit(fetch_loc, alias, 6))
+            futures.append(pool.submit(fetch_internet_archive, alias, 6))
+            futures.append(pool.submit(fetch_smithsonian, alias, 6))
+            futures.append(pool.submit(fetch_harvard, alias, 6))
         for fut in futures:
-            _add(fut.result())
+            _add(fut.result(), require_relevance=True)
 
-    if len(all_items) >= 2:
-        return all_items, "Multi-archive museum & colonial records loaded."
+    # Prioritize dated photos first, then sort chronologically for cleaner time-slider coverage
+    all_items.sort(key=lambda x: (x.get("year_start") is None, -(x.get("confidence") or 0)))
+    all_items = all_items[:25]
 
-    # Tier 3: Regional / City-Level Fallback ('Estimated (Amber)')
+    if all_items:
+        return all_items, "Verified landmark-matched archival records loaded."
+
+    # Only fall back to regional records if ZERO landmark-matched images were found
     region_query = region_hint or REGIONAL_FALLBACKS.get(landmark_name)
     if not region_query and "," in landmark_name:
         region_query = landmark_name.split(",")[-1].strip()
@@ -590,41 +612,35 @@ def fetch_media_4_tier(landmark_name: str, lat: float, lon: float, region_hint: 
     if region_query:
         with ThreadPoolExecutor(max_workers=5) as pool:
             for fut in (
+                pool.submit(fetch_wikimedia_text, region_query, 6),
                 pool.submit(fetch_vam, region_query, 4),
                 pool.submit(fetch_loc, region_query, 4),
                 pool.submit(fetch_internet_archive, region_query, 4),
-                pool.submit(fetch_smithsonian, region_query, 4),
-                pool.submit(fetch_harvard, region_query, 4),
             ):
-                _add(fut.result(), override_badge="Estimated (Amber)", is_regional=True)
+                _add(fut.result(), require_relevance=False, override_badge="Estimated (Amber)", is_regional=True)
 
     if all_items:
-        return all_items, f"No verified archival images found for this exact spot yet — showing nearest regional records ({region_query})."
+        return all_items[:12], f"No exact archival images found — showing nearest regional records ({region_query})."
 
-    # Tier 4: Graceful Empty State
     return [], "No verified archival images found for this exact spot yet — showing historical summary and 3D map."
 
 
 def fetch_and_chunk_wikipedia(landmark_name: str, chunk_size: int = 800, overlap: int = 150) -> tuple[str, str, list[dict]]:
-    """Tries exact name first, then loops through generated historical/colonial aliases if needed."""
     aliases = generate_search_aliases(landmark_name)
     page = None
     last_err = None
-
     for candidate in aliases:
         try:
             page = wikipedia.page(candidate, auto_suggest=True)
             break
         except Exception as e:
             last_err = e
-
     if not page:
         raise RuntimeError(f"No Wikipedia page found across aliases {aliases}: {last_err}")
 
     summary = page.summary[:600]
     source_url = page.url
     full_text = page.content
-
     chunks = []
     start = 0
     while start < len(full_text):
@@ -637,12 +653,16 @@ def fetch_and_chunk_wikipedia(landmark_name: str, chunk_size: int = 800, overlap
                 "year_hint": extract_year(chunk_text),
             })
         start += (chunk_size - overlap)
-
     return summary, source_url, chunks[:20]
 
 
 def get_or_ingest_landmark(
-    name: str, lat: float, lon: float, wikidata_id: Optional[str] = None, region_hint: Optional[str] = None
+    name: str,
+    lat: float,
+    lon: float,
+    wikidata_id: Optional[str] = None,
+    region_hint: Optional[str] = None,
+    force_refresh: bool = False,
 ) -> tuple[dict, str]:
     existing = (
         supabase_client.table("landmarks")
@@ -652,20 +672,30 @@ def get_or_ingest_landmark(
         .execute()
         .data
     )
+
     if existing:
-        return existing[0], "Loaded from ChronoScape archive cache."
+        landmark = existing[0]
+        if not force_refresh:
+            return landmark, "Loaded from ChronoScape archive cache."
+
+        # Force refresh: wipe stale/irrelevant cached media and re-fetch cleanly
+        landmark_id = landmark["id"]
+        supabase_client.table("media").delete().eq("landmark_id", landmark_id).execute()
+        imgs, notice_msg = fetch_media_4_tier(landmark["name"], lat, lon, region_hint=region_hint)
+        if imgs:
+            media_vecs = get_embeddings_batch([f"{i['title']} - {i['description']}".strip() for i in imgs])
+            for img, vec in zip(imgs, media_vecs):
+                img["landmark_id"] = landmark_id
+                img["embedding"] = vec
+            supabase_client.table("media").insert(imgs).execute()
+        return landmark, notice_msg
 
     try:
         summary, _, chunks = fetch_and_chunk_wikipedia(name)
     except Exception as e:
         raise HTTPException(status_code=404, detail=f"Could not retrieve historical records for '{name}': {e}")
 
-    insert_payload = {
-        "name": name.strip(),
-        "lat": lat,
-        "lon": lon,
-        "summary": summary,
-    }
+    insert_payload = {"name": name.strip(), "lat": lat, "lon": lon, "summary": summary}
     if wikidata_id:
         insert_payload["wikidata_id"] = wikidata_id
 
@@ -709,11 +739,16 @@ def health():
 @app.post("/explore")
 def explore_landmark(req: ExploreRequest):
     landmark, notice = get_or_ingest_landmark(
-        req.name, req.lat, req.lon, wikidata_id=req.wikidata_id, region_hint=req.region_hint
+        req.name,
+        req.lat,
+        req.lon,
+        wikidata_id=req.wikidata_id,
+        region_hint=req.region_hint,
+        force_refresh=req.force_refresh,
     )
     media = (
         supabase_client.table("media")
-        .select("id, source, media_type, title, description, year_start, image_url, thumb_url, license, attribution, source_url, badge, confidence")
+        .select("id, source, media_type, title, description, year_start, year_end, image_url, thumb_url, license, attribution, source_url, badge, confidence")
         .eq("landmark_id", landmark["id"])
         .order("confidence", desc=True)
         .execute()
@@ -761,7 +796,6 @@ def ask_the_past(req: AskRequest):
     except Exception:
         pass
 
-    # Enrich embedding query with historical aliases so colonial terms match chunks
     enriched_query = f"{req.question} ({', '.join(aliases[:3])})"
     q_embedding = get_embeddings_batch([enriched_query])[0]
     rpc_res = supabase_client.rpc(
@@ -838,7 +872,6 @@ def ask_the_past(req: AskRequest):
 
 @app.get("/image-proxy")
 def proxy_image(url: str = Query(..., description="Archival image URL to proxy")):
-    """Proxies archival image bytes so local ISPs cannot block image loading in Flutter."""
     allowed_prefixes = (
         "https://upload.wikimedia.org/",
         "https://commons.wikimedia.org/",
