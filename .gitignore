@@ -13,6 +13,9 @@ supabase/.temp/
 .DS_Store
 .vscode/
 .idea/
+app/android/app/src/main/res/values/strings.xml
+app/android/build/
+.idea/
 .env
 __pycache__/
 *.pyc

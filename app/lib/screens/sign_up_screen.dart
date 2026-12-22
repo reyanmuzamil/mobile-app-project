@@ -62,6 +62,7 @@ class _SignUpScreenState extends State<SignUpScreen> {
       final response = await Supabase.instance.client.auth.signUp(
         email: this.email_controller.text.trim(),
         password: this.password_controller.text,
+        emailRedirectTo: 'io.supabase.sheapp://login-callback/',
       );
       if (!mounted) {
         return;
